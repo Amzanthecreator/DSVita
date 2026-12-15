@@ -2,7 +2,7 @@
 
 [![Rust](https://github.com/Grarak/DSVita/actions/workflows/rust.yml/badge.svg)](https://github.com/Grarak/DSVita/actions/workflows/rust.yml)
 
-Fast NDS Emulator for ARM32/PSVita
+Fast NDS Emulator for ARM32/PSVita 
 
 ## Status
 
