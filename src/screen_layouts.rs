@@ -9,6 +9,19 @@ use std::ffi::CString;
 use std::path::PathBuf;
 use std::str::FromStr;
 
+// ---- "Map Overlay" layout settings (KH 358/2 Days mini map) ----
+/// Name of the built-in layout that shows only a cropped piece of the bottom screen.
+const MAP_LAYOUT_NAME: &str = "Map Overlay";
+/// Piece of the bottom screen to show: x, y, width, height in DS pixels (screen is 256x192).
+/// If the map box edge looks cut off or shows a frame, nudge these by a few pixels.
+const MAP_CROP: [u16; 4] = [103, 53, 122, 84];
+/// Size of the map box relative to the top screen's scale (0.4 = 40%).
+const MAP_BOX_SCALE: f32 = 0.4;
+/// Gap between the map box and the top screen's top/right edge, in DS pixels.
+const MAP_BOX_MARGIN: f32 = 4.0;
+/// Opacity of the map box (1.0 = fully opaque, 0.5 = half transparent).
+const MAP_BOX_ALPHA: f32 = 0.8;
+
 fn get_predefined_layouts() -> Vec<(&'static str, [[f32; 9]; 4], f32)> {
     let mut layouts = Vec::new();
 
@@ -137,6 +150,28 @@ fn get_predefined_layouts() -> Vec<(&'static str, [[f32; 9]; 4], f32)> {
         layouts.push(("Int Focus Overlap", [top_mtx, bottom_mtx], 1.0));
     }
 
+    {
+        // "Map Overlay": top screen at full height, centered; only a cropped piece of the
+        // bottom screen (the mini map, see MAP_CROP) is drawn small in the top right corner.
+        // Kept last so the indices of the other layouts do not change.
+        let full_height_scale = PRESENTER_SCREEN_HEIGHT as f32 / DISPLAY_HEIGHT as f32;
+        let guest_top_width = DISPLAY_WIDTH as f32 * full_height_scale;
+        let width_remaining_space = PRESENTER_SCREEN_WIDTH as f32 - guest_top_width;
+        let top_mtx = Matrix3::new_translation(&Vector2::new(guest_top_width / 2.0 + width_remaining_space / 2.0, PRESENTER_SCREEN_HEIGHT as f32 / 2.0)) * Matrix3::new_scaling(full_height_scale);
+
+        let map_scale = full_height_scale * MAP_BOX_SCALE;
+        let map_width = MAP_CROP[2] as f32 * map_scale;
+        let map_height = MAP_CROP[3] as f32 * map_scale;
+        let margin = MAP_BOX_MARGIN * full_height_scale;
+        let top_screen_right = width_remaining_space / 2.0 + guest_top_width;
+        // The quad is the full 256x192 screen; scale it down to the crop's size and aspect
+        let bottom_mtx = Matrix3::new_translation(&Vector2::new(top_screen_right - margin - map_width / 2.0, margin + map_height / 2.0))
+            * Matrix3::new_nonuniform_scaling(&Vector2::new(map_width / DISPLAY_WIDTH as f32, map_height / DISPLAY_HEIGHT as f32));
+
+        // Widescreen coefficient 1.0 keeps the widescreen 3D hack off for this layout
+        layouts.push((MAP_LAYOUT_NAME, [top_mtx, bottom_mtx], 1.0));
+    }
+
     layouts
         .iter()
         .map(|(name, mtxs, wide_screen_coefficient)| {
@@ -180,6 +215,16 @@ impl ScreenLayouts {
             return None;
         }
         self.custom[index - predefined].overlay.as_ref().map(|name| self.overlays_dir.join(name))
+    }
+
+    /// Piece of the bottom screen (x, y, width, height in DS pixels) this layout shows,
+    /// or `None` when the whole bottom screen is shown.
+    fn crop(&self, index: usize) -> Option<[u16; 4]> {
+        if index < self.predefined.len() && self.predefined[index].0 == MAP_LAYOUT_NAME {
+            Some(MAP_CROP)
+        } else {
+            None
+        }
     }
 
     fn convert_custom_layout(&self, index: usize) -> [[f32; 9]; 4] {
@@ -254,6 +299,8 @@ pub struct ScreenLayout {
     screen_top: [f32; 16],
     screen_bottom: [f32; 16],
     bottom_inverse_mtx: [f32; 9],
+    // Piece of the bottom screen that is shown (x, y, w, h in DS pixels), None = all of it
+    bottom_crop: Option<[u16; 4]>,
 }
 
 impl ScreenLayout {
@@ -321,7 +368,7 @@ impl ScreenLayout {
             overlap
         };
 
-        ScreenLayout {
+        let mut layout = ScreenLayout {
             index,
             swap,
             top_scale_index,
@@ -366,7 +413,35 @@ impl ScreenLayout {
                 0.0,
             ],
             bottom_inverse_mtx,
-        }
+            bottom_crop: screen_layouts.crop(index),
+        };
+        layout.apply_bottom_crop();
+        layout
+    }
+
+    /// Narrows the texture coordinates of the quad that shows the DS bottom screen to the
+    /// crop rectangle, so only that piece is drawn (stretched over the whole quad).
+    fn apply_bottom_crop(&mut self) {
+        let Some([crop_x, crop_y, crop_w, crop_h]) = self.bottom_crop else {
+            return;
+        };
+        let u_left = crop_x as f32 / DISPLAY_WIDTH as f32;
+        let u_right = (crop_x + crop_w) as f32 / DISPLAY_WIDTH as f32;
+        // In the quads above v is 1.0 at the top edge of the screen and 0.0 at the bottom edge
+        let v_top = 1.0 - crop_y as f32 / DISPLAY_HEIGHT as f32;
+        let v_bottom = 1.0 - (crop_y + crop_h) as f32 / DISPLAY_HEIGHT as f32;
+
+        // The DS bottom screen is drawn in the "top" quad while the screens are swapped.
+        // Vertex order: top-left, top-right, bottom-right, bottom-left, each (x, y, u, v).
+        let quad = if self.swap { &mut self.screen_top } else { &mut self.screen_bottom };
+        quad[2] = u_left;
+        quad[3] = v_top;
+        quad[6] = u_right;
+        quad[7] = v_top;
+        quad[10] = u_right;
+        quad[11] = v_bottom;
+        quad[14] = u_left;
+        quad[15] = v_bottom;
     }
 
     pub fn apply_settings_event(&self, screen_layouts: &ScreenLayouts, offset: i8, swap: bool, top_screen_scale_offset: i8, bottom_screen_scale_offset: i8) -> ScreenLayout {
@@ -382,12 +457,21 @@ impl ScreenLayout {
     pub fn normalize_touch_points(&self, x: i16, y: i16) -> (i16, i16) {
         let mut touch_points = [x as f32, y as f32, 1.0];
         unsafe { math::matvec3(self.bottom_inverse_mtx.as_ptr() as _, touch_points.as_ptr() as _, touch_points.as_mut_ptr() as _) };
+        if let Some([crop_x, crop_y, crop_w, crop_h]) = self.bottom_crop {
+            // The quad shows only the crop rectangle, so map its local coordinates into it
+            let local_x = touch_points[0] + DISPLAY_WIDTH as f32 / 2.0;
+            let local_y = touch_points[1] + DISPLAY_HEIGHT as f32 / 2.0;
+            return (
+                (crop_x as f32 + local_x / DISPLAY_WIDTH as f32 * crop_w as f32) as i16,
+                (crop_y as f32 + local_y / DISPLAY_HEIGHT as f32 * crop_h as f32) as i16,
+            );
+        }
         (touch_points[0] as i16 + DISPLAY_WIDTH as i16 / 2, touch_points[1] as i16 + DISPLAY_HEIGHT as i16 / 2)
     }
 
     pub fn get_screen_top(&self) -> (&[f32; 16], f32, bool) {
         if self.swap {
-            (&self.screen_bottom, if self.overlap { 0.5 } else { 1.0 }, false)
+            (&self.screen_bottom, if self.bottom_crop.is_some() { MAP_BOX_ALPHA } else if self.overlap { 0.5 } else { 1.0 }, false)
         } else {
             (&self.screen_top, 1.0, true)
         }
@@ -397,7 +481,7 @@ impl ScreenLayout {
         if self.swap {
             (&self.screen_top, 1.0, true)
         } else {
-            (&self.screen_bottom, if self.overlap { 0.5 } else { 1.0 }, false)
+            (&self.screen_bottom, if self.bottom_crop.is_some() { MAP_BOX_ALPHA } else if self.overlap { 0.5 } else { 1.0 }, false)
         }
     }
 }
